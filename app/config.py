@@ -32,6 +32,16 @@ class Settings(BaseSettings):
     use_mmr: bool = True
     max_history_turns: int = 6
 
+    # Test-case generator agent
+    testgen_max_tokens: int = 4096  # output-token cap per LLM call (test case batches are long)
+    testgen_max_context_tokens: int = 6000  # budget for document text sent to the LLM
+    testgen_focus_k: int = 12  # passages retrieved when a focus is given
+    testgen_max_requirements: int = 15
+    testgen_batch_size: int = 4  # requirements per generation call
+    testgen_max_tests_per_requirement: int = 3
+    testgen_max_attempts: int = 2  # generation rounds to fill coverage gaps
+    testgen_max_revisions: int = 3  # rounds of reviewer feedback
+
     # Storage
     data_dir: Path = Path("data")
     collection_name: str = "pdf_chunks"
@@ -44,6 +54,10 @@ class Settings(BaseSettings):
     @property
     def registry_path(self) -> Path:
         return self.data_dir / "registry.db"
+
+    @property
+    def agent_runs_path(self) -> Path:
+        return self.data_dir / "agent_runs.db"
 
 
 @lru_cache

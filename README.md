@@ -17,6 +17,7 @@ Built entirely in Python with **LangChain**, **ChromaDB**, **FastAPI** and **Str
 - **De-duplication**: documents are identified by SHA-256 content hash, so a file is never indexed twice. Re-ingesting is idempotent.
 - **Pluggable models**: switch the LLM or embeddings with one environment variable. Local `all-MiniLM-L6-v2` embeddings on ONNX Runtime are the default, so there's no API cost and no PyTorch install.
 - **Persistent storage**: ChromaDB stores the vectors and SQLite stores the document registry. Both survive restarts.
+- **Test case generator agent**: a LangGraph agent reads requirement documents, extracts testable requirements and drafts test cases, then pauses for a person to approve, reject or give feedback ([details](#-test-case-generator-agent)).
 - **Evaluation script**: measures retrieval quality with Hit-Rate@k and MRR on a labelled question set.
 - **Tested and containerised**: the pytest suite uses fake LLMs and embeddings, so it needs no API keys. Docker Compose runs the full stack.
 
@@ -50,11 +51,38 @@ flowchart LR
 3. **Generate**: the LLM answers using only the numbered passages and cites them as `[n]`.
 4. **Stream**: sources are sent first, then answer tokens, so the UI can show citations immediately.
 
+## 🧪 Test Case Generator Agent
+
+Choose **🧪 Test case generator** in the sidebar, select a requirements document (a spec, user stories, acceptance criteria) and optionally give a focus such as *"login and account lockout"*. A LangGraph agent drafts test cases, and nothing can be exported until a person has reviewed them.
+
+```mermaid
+flowchart LR
+    A[load_context<br/>capped by token budget] --> B[extract_requirements<br/>structured output]
+    B --> C[generate_tests<br/>batched, structured output]
+    C --> D{validate}
+    D -- coverage gaps --> C
+    D --> E[[human_review<br/>LangGraph interrupt]]
+    E -- rejected + feedback --> C
+    E -- approved --> F[finalize → CSV / JSON export]
+```
+
+1. **Load context**: reads the selected documents (or the passages most relevant to the focus), up to `TESTGEN_MAX_CONTEXT_TOKENS`.
+2. **Extract requirements**: the LLM returns a typed `RequirementList`. Each requirement must cite a passage, and any that cite a passage that doesn't exist are dropped as ungrounded.
+3. **Generate tests**: positive, negative and edge test cases with preconditions, steps, expected result and priority. Requirements are sent in small batches so each response stays within the output-token limit.
+4. **Validate**: drops test cases that reference unknown requirements, have no steps or expected result, or duplicate another case, and enforces a per-requirement limit. Requirements left without tests go back to the generator a bounded number of times.
+5. **Human review**: the graph pauses with a LangGraph `interrupt`. The reviewer approves or rejects each test case. Rejections with feedback are rewritten and come back for another review. Every note the agent made (dropped items, truncated context) is shown alongside.
+6. **Finalize**: only approved test cases are kept and can be downloaded as CSV or JSON.
+
+**Structured outputs.** With Claude, OpenAI, Groq and Ollama the agent uses the provider's native tool calling (`with_structured_output`), validated against Pydantic models. Models without tool calling fall back to JSON instructions plus a `PydanticOutputParser`. Both paths retry once on invalid output.
+
+Run state is saved by a LangGraph SQLite checkpointer (`data/agent_runs.db`), so a review waiting for a person survives API restarts.
+
 ## 🧰 Tech Stack
 
 | Layer | Technology |
 |---|---|
-| LLM orchestration | LangChain (LCEL, prompt templates, retrievers) |
+| LLM orchestration | LangChain (LCEL, prompt templates, retrievers, structured outputs) |
+| Agents | LangGraph (state graph, conditional edges, human-in-the-loop `interrupt`, checkpointer) |
 | Vector database | ChromaDB (persistent, cosine HNSW) |
 | Embeddings | `all-MiniLM-L6-v2` on ONNX Runtime (default), Sentence-Transformers, OpenAI, Ollama |
 | LLMs | Groq (GPT-OSS 120B), Ollama (Llama 3, Mistral, …), Anthropic Claude, OpenAI GPT |
@@ -102,7 +130,7 @@ Edit `.env` and set `LLM_PROVIDER` and the matching key:
 Use two terminals, both from the project root with the venv active:
 
 ```powershell
-uvicorn app.main:app --reload          # API  → http://localhost:8000/docs
+uvicorn app.main:app --reload --reload-dir app   # API  → http://localhost:8000/docs
 streamlit run ui/streamlit_app.py      # UI   → http://localhost:8501
 ```
 
@@ -141,6 +169,10 @@ Interactive docs: `http://localhost:8000/docs`
 | `DELETE` | `/documents/{doc_id}` | Remove a document and its vectors |
 | `POST` | `/chat` | Ask a question and get the answer with sources |
 | `POST` | `/chat/stream` | Same, streamed as NDJSON events (`sources`, `token`, `done`, `error`) |
+| `POST` | `/agents/test-cases` | Start the test case agent on `doc_ids` (+ optional `focus`); returns drafts awaiting review |
+| `GET` | `/agents/test-cases/{run_id}` | Current state of a run |
+| `POST` | `/agents/test-cases/{run_id}/review` | Submit `approve` / `reject` IDs and optional `feedback` |
+| `GET` | `/agents/test-cases/{run_id}/export?format=csv\|json` | Download approved test cases (`409` until the review is finished) |
 
 Example:
 
@@ -152,7 +184,7 @@ curl -X POST http://localhost:8000/chat -H "Content-Type: application/json" -d '
 }'
 ```
 
-The API is **stateless**. The client sends the chat history with each request, so the backend scales horizontally without session storage.
+The chat API is **stateless**. The client sends the chat history with each request, so the backend scales horizontally without session storage. Test case agent runs are the exception: their state is checkpointed in SQLite while they wait for review.
 
 ## ⚙️ Configuration
 
@@ -169,6 +201,12 @@ All settings are environment variables (see `.env.example`):
 | `USE_MMR` | `true` | MMR or plain similarity search |
 | `MAX_HISTORY_TURNS` | `6` | Conversation turns sent to the LLM |
 | `MAX_UPLOAD_MB` | `50` | Per-file upload limit |
+| `TESTGEN_MAX_TOKENS` | `4096` | Output-token cap for each test case agent LLM call |
+| `TESTGEN_MAX_CONTEXT_TOKENS` | `6000` | Budget for document text sent to the agent (estimated at ~4 characters per token) |
+| `TESTGEN_MAX_REQUIREMENTS` | `15` | Requirements extracted per run |
+| `TESTGEN_BATCH_SIZE` | `4` | Requirements per test generation call |
+| `TESTGEN_MAX_TESTS_PER_REQUIREMENT` | `3` | Upper limit enforced by validation |
+| `TESTGEN_MAX_ATTEMPTS` / `TESTGEN_MAX_REVISIONS` | `2` / `3` | Coverage retries / reviewer feedback rounds |
 
 > Changing the embedding model changes the vector dimensions, so delete the `data/` folder and re-upload your PDFs.
 
@@ -178,7 +216,7 @@ All settings are environment variables (see `.env.example`):
 pytest -v
 ```
 
-The tests use `DeterministicFakeEmbedding` and `FakeListChatModel`, so they run offline in seconds with no API keys. They cover parsing and validation, chunk metadata, de-duplication, document-filtered retrieval, question condensing, streaming event order and every API endpoint.
+The tests use `DeterministicFakeEmbedding` and `FakeListChatModel`, so they run offline in seconds with no API keys. They cover parsing and validation, chunk metadata, de-duplication, document-filtered retrieval, question condensing, streaming event order and every API endpoint. The agent tests cover requirement grounding, validation and coverage retries, the token budget, the review and feedback loop, native tool-call structured output, and the export gate.
 
 ## 📊 Evaluating Retrieval
 
@@ -203,6 +241,7 @@ docuchat/
 │   ├── documents.py      # Vector store + document lifecycle
 │   ├── registry.py       # SQLite document registry
 │   ├── rag.py            # Conversational RAG chain
+│   ├── testgen.py        # LangGraph test case generator agent
 │   ├── dependencies.py   # Dependency injection
 │   └── schemas.py        # Pydantic request/response models
 ├── ui/streamlit_app.py   # Chat UI

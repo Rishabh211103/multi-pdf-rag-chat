@@ -113,6 +113,215 @@ def ask(question: str) -> None:
     st.session_state.pending_question = question
 
 
+# ---------------- Test case generator (LangGraph agent) ----------------
+
+CHAT_MODE, TESTGEN_MODE = "💬 Chat", "🧪 Test case generator"
+DECISIONS = ["Undecided", "Approve", "Reject"]
+
+
+def error_detail(exc: requests.RequestException) -> str:
+    try:
+        return exc.response.json()["detail"]
+    except Exception:
+        return str(exc)
+
+
+def numbered(items: list[str]) -> str:
+    return "\n".join(f"{i}. {item}" for i, item in enumerate(items, start=1))
+
+
+def set_all_decisions(run: dict, value: str) -> None:
+    st.session_state.testgen_default = value
+    st.session_state.testgen_editor_version = st.session_state.get("testgen_editor_version", 0) + 1
+
+
+def render_review(run: dict) -> None:
+    pending = [c for c in run["test_cases"] if c["status"] == "pending"]
+    approved = [c for c in run["test_cases"] if c["status"] == "approved"]
+    req_text = {r["id"]: r["text"] for r in run["requirements"]}
+
+    if approved:
+        with st.expander(f"✅ {len(approved)} already approved"):
+            st.dataframe(
+                [{"ID": c["id"], "Requirement": c["requirement_id"], "Title": c["title"]} for c in approved],
+                hide_index=True, width="stretch",
+            )
+
+    if not pending:
+        st.info("No drafts are left to review. Click **Submit review** to finish with the approved test cases.")
+        if st.button("Submit review", type="primary", icon=":material/fact_check:", key="finish_review"):
+            try:
+                st.session_state.testgen_run = api(
+                    "POST", f"/agents/test-cases/{run['run_id']}/review", json={}, timeout=120
+                )
+            except requests.RequestException as exc:
+                st.error(f"Review failed: {error_detail(exc)}")
+                return
+            st.rerun()
+        return
+
+    html_block(f'<div class="dc-section-title">Review {len(pending)} draft test case(s)</div>')
+    left, right, _ = st.columns([1, 1, 3])
+    left.button("Approve all", on_click=set_all_decisions, args=(run, "Approve"), type="tertiary")
+    right.button("Clear", on_click=set_all_decisions, args=(run, "Undecided"), type="tertiary")
+
+    default = st.session_state.get("testgen_default", "Undecided")
+    rows = [
+        {
+            # Only the requirement ID here; the full text is in the "requirements extracted" expander.
+            "Decision": default, "ID": c["id"], "Req": c["requirement_id"],
+            "Title": c["title"], "Type": c["type"], "Priority": c["priority"],
+            "Expected result": c["expected_result"], "Steps": " → ".join(c["steps"]),
+        }
+        for c in pending
+    ]
+    edited = st.data_editor(
+        rows,
+        key=f"testgen_editor_{run['run_id']}_{run['revisions']}_{st.session_state.get('testgen_editor_version', 0)}",
+        hide_index=True,
+        width="stretch",
+        disabled=[k for k in (rows[0] if rows else {}) if k != "Decision"],
+        column_config={
+            "Decision": st.column_config.SelectboxColumn(options=DECISIONS, required=True, width="small"),
+            "ID": st.column_config.TextColumn(width=70),
+            "Req": st.column_config.TextColumn(width=60),
+            "Title": st.column_config.TextColumn(width="large"),
+            "Type": st.column_config.TextColumn(width=75),
+            "Priority": st.column_config.TextColumn(width=70),
+            "Expected result": st.column_config.TextColumn(width="large"),
+            "Steps": st.column_config.TextColumn(width="large"),
+        },
+    )
+
+    with st.expander("🔎 Full details of each draft test case"):
+        for c in pending:
+            st.markdown(
+                f"**{c['id']} · {html.escape(c['title'])}**  \n"
+                f"<small>{c['requirement_id']}: {html.escape(req_text.get(c['requirement_id'], ''))} · "
+                f"{c['type']} · {c['priority']} priority</small>",
+                unsafe_allow_html=True,
+            )
+            if c["preconditions"]:
+                st.markdown("*Preconditions:* " + "; ".join(c["preconditions"]))
+            st.markdown(numbered(c["steps"]).replace("\n", "  \n"))
+            st.markdown(f"*Expected:* {c['expected_result']}")
+            st.divider()
+
+    with st.form("review"):
+        feedback = st.text_area(
+            "Feedback for rejected test cases (optional)",
+            key=f"feedback_{run['run_id']}_{run['revisions']}",  # new box for each review round
+            placeholder="e.g. Add boundary values and the error message text from the spec",
+            help="With feedback, the agent rewrites the rejected test cases and sends them back for review. "
+            "Without it, rejected test cases are simply removed.",
+        )
+        submitted = st.form_submit_button("Submit review", type="primary", icon=":material/fact_check:")
+    if submitted:
+        decision = {
+            "approve": [r["ID"] for r in edited if r["Decision"] == "Approve"],
+            "reject": [r["ID"] for r in edited if r["Decision"] == "Reject"],
+            "feedback": feedback or None,
+        }
+        undecided = len(edited) - len(decision["approve"]) - len(decision["reject"])
+        # Without a rewrite round this review is final, so every draft needs an explicit decision.
+        if undecided and not (decision["reject"] and feedback):
+            st.warning(f"Approve or reject the {undecided} undecided test case(s) before finishing the review.")
+            return
+        with st.spinner("Applying your review…"):
+            try:
+                st.session_state.testgen_run = api(
+                    "POST", f"/agents/test-cases/{run['run_id']}/review", json=decision, timeout=900
+                )
+            except requests.RequestException as exc:
+                if getattr(exc.response, "status_code", None) == 404:
+                    # The API no longer has this run (e.g. its data folder was cleared); start over.
+                    st.session_state.pop("testgen_run", None)
+                    st.error("This draft no longer exists on the server. Generate the test cases again.")
+                else:
+                    st.error(f"Review failed: {error_detail(exc)}")
+                return
+        st.session_state.testgen_default = "Undecided"
+        st.rerun()
+
+
+def render_approved(run: dict) -> None:
+    cases = run["test_cases"]
+    st.success(f"Review complete: {len(cases)} approved test case(s) ready to export.")
+    st.dataframe(
+        [
+            {"ID": c["id"], "Requirement": c["requirement_id"], "Title": c["title"], "Type": c["type"],
+             "Priority": c["priority"], "Steps": numbered(c["steps"]), "Expected result": c["expected_result"]}
+            for c in cases
+        ],
+        hide_index=True, width="stretch",
+    )
+    if not cases:
+        return
+    cols = st.columns(2)
+    for col, fmt, mime in ((cols[0], "csv", "text/csv"), (cols[1], "json", "application/json")):
+        try:
+            response = requests.get(
+                f"{API_URL}/agents/test-cases/{run['run_id']}/export", params={"format": fmt}, timeout=30
+            )
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            col.error(f"Export failed: {error_detail(exc)}")
+            continue
+        col.download_button(
+            f"Download {fmt.upper()}", response.content, file_name=f"test_cases_{run['run_id']}.{fmt}",
+            mime=mime, icon=":material/download:", width="stretch",
+        )
+
+
+def render_test_generator(selected_ids: list[str]) -> None:
+    html_block(
+        '<div class="dc-eyebrow">🧪 LangGraph agent · human in the loop</div>'
+        '<div class="dc-title">Generate <span class="dc-grad">test cases</span></div>'
+        '<p class="dc-sub">The agent reads your requirement documents, extracts testable requirements and drafts '
+        "positive, negative and edge test cases. You approve or reject each one; only approved tests can be exported.</p>"
+    )
+    if not selected_ids:
+        st.info("Upload a requirements document (PDF) and select it in the sidebar.")
+        return
+
+    with st.form("testgen"):
+        focus = st.text_input(
+            "Focus (optional)", placeholder="e.g. login and account lockout",
+            help="Leave empty to cover the whole document (up to the context budget).",
+        )
+        generate = st.form_submit_button("Generate test cases", type="primary", icon=":material/science:")
+    if generate:
+        with st.spinner("The agent is reading the documents and drafting test cases…"):
+            try:
+                st.session_state.testgen_run = api(
+                    "POST", "/agents/test-cases", json={"doc_ids": selected_ids, "focus": focus or None}, timeout=900
+                )
+                st.session_state.testgen_default = "Undecided"
+            except requests.RequestException as exc:
+                st.error(f"Generation failed: {error_detail(exc)}")
+
+    run = st.session_state.get("testgen_run")
+    if not run:
+        return
+
+    if run["requirements"]:
+        with st.expander(f"📋 {len(run['requirements'])} requirements extracted"):
+            for r in run["requirements"]:
+                st.markdown(f"**{r['id']}** {r['text']}  \n<small>{html.escape(r['filename'])} · p. {r['page']}</small>",
+                            unsafe_allow_html=True)
+    if run["issues"]:
+        with st.expander(f"⚠️ {len(run['issues'])} agent note(s)"):
+            for issue in run["issues"]:
+                st.markdown(f"- {issue}")
+
+    if run["status"] == "failed":
+        st.error("The agent could not draft test cases from these documents. See the notes above.")
+    elif run["status"] == "awaiting_review":
+        render_review(run)
+    elif run["status"] == "approved":
+        render_approved(run)
+
+
 # ---------------- Sidebar: brand, upload, documents ----------------
 with st.sidebar:
     html_block(
@@ -189,6 +398,10 @@ with st.sidebar:
             name_col.caption(f"{doc['pages']} pages · {doc['chunks']} chunks")
 
     st.divider()
+    html_block('<div class="dc-side-label">Mode</div>')
+    mode = st.radio("Mode", [CHAT_MODE, TESTGEN_MODE], key="mode", label_visibility="collapsed")
+
+    st.divider()
     if st.button("New chat", icon=":material/add_comment:", disabled=not st.session_state.messages):
         st.session_state.messages = []
         st.rerun()
@@ -196,6 +409,10 @@ with st.sidebar:
 
 
 # ---------------- Main: hero, stats, chat ----------------
+if mode == TESTGEN_MODE:
+    render_test_generator(selected_ids)
+    st.stop()
+
 html_block(
     '<div class="dc-eyebrow">⚡ Retrieval-Augmented Generation</div>'
     '<div class="dc-title">Chat with your <span class="dc-grad">PDFs</span></div>'
